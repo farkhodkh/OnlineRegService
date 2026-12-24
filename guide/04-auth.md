@@ -330,23 +330,119 @@ async def me(
     return MeOut(user=UserOut.model_validate(user), admin_slug=slug)
 ```
 
-## Как проверить
+## Как запустить для проверки
 
-```bash
-curl -i -X POST localhost:8000/api/auth/code -H 'Content-Type: application/json' \
-     -d '{"phone":"8 999 123-45-67"}'                                   # 204
-curl -X POST localhost:8000/api/auth/verify -H 'Content-Type: application/json' \
-     -d '{"phone":"+7 999 123 45 67","code":"0000"}'                    # токен, phone=+79991234567
+### 1. Промежуточный `app/main.py`
+
+Минимальный `main.py` из [главы 02](02-docker.md) содержит только `/health`, эндпоинтов `/api/auth/*`
+в нём нет. Подключите роутер авторизации. Файл должен лежать **в `app/`**, а не в корне проекта:
+`Dockerfile` и команда запуска ищут приложение как `app.main:app`. Если раньше вы создали `main.py`
+в корне, удалите его.
+
+```python
+"""Точка входа FastAPI. Роутеры остальных глав подключаются по мере готовности."""
+import logging
+
+from fastapi import FastAPI
+
+from app.api import auth
+
+logging.basicConfig(level=logging.INFO)  # чтобы видеть в логе «Код подтверждения для …»
+
+app = FastAPI(
+    title="Онлайн-запись",
+    description="Тестовый код подтверждения — 0000.",
+)
+
+app.include_router(auth.router)
+
+
+@app.get("/health", tags=["Служебное"])
+async def health() -> dict[str, str]:
+    return {"status": "ok"}
 ```
 
-| Ситуация | Код |
-|---|---|
-| Код отправлен | 204 |
-| Некорректный номер | 422 |
-| Неверный или просроченный код | 400 |
-| Больше 5 попыток | 429 |
-| Защищённый эндпоинт без токена | 401 |
+Полная версия `app/main.py` — в [главе 10](10-ui.md).
 
-**Готово, когда** вход по номеру и коду `0000` выдаёт cookie и токен, а с неверным кодом приходит 400.
+### 2. Запуск
+
+Postgres и Redis работают в Docker, миграции применены ([глава 03](03-data-model.md)). API запускаем
+локально из корня проекта:
+
+```bash
+docker compose up -d postgres redis      # если compose в docker/: добавьте -f docker/docker-compose.yml
+source .venv/bin/activate
+uvicorn app.main:app --reload
+```
+
+Если `.env` пустой, действуют значения по умолчанию из `config.py`: `localhost:5432/booking`
+и `localhost:6379`. Именно туда `docker compose` пробрасывает порты.
+
+## Как проверить
+
+### В браузере
+
+Откройте http://localhost:8000/docs.
+
+1. Выполните `POST /api/auth/code` с телефоном `8 999 123-45-67`.
+2. Выполните `POST /api/auth/verify` с кодом `0000` и скопируйте `access_token` из ответа.
+3. Нажмите кнопку **Authorize** вверху страницы, вставьте токен и выполните `GET /api/auth/me`.
+
+### Через curl
+
+Запросить код (204):
+
+```bash
+curl -i -X POST localhost:8000/api/auth/code -H 'Content-Type: application/json' -d '{"phone":"8 999 123-45-67"}'
+```
+
+Войти (200, в ответе токен и `phone: "+79991234567"`):
+
+```bash
+curl -X POST localhost:8000/api/auth/verify -H 'Content-Type: application/json' -d '{"phone":"+7 999 123 45 67","code":"0000"}'
+```
+
+Текущий пользователь по токену (200):
+
+```bash
+curl localhost:8000/api/auth/me -H "Authorization: Bearer <токен из ответа>"
+```
+
+Без токена (401):
+
+```bash
+curl -i localhost:8000/api/auth/me
+```
+
+### Что проверить
+
+| Проверка | Как | Ожидание |
+|---|---|---|
+| Номер нормализуется | `code` с `8 999 123-45-67`, затем `verify` с `+7 999 123 45 67` | 200, `phone: "+79991234567"` |
+| Неверный номер | `code` с `12345` | 422 |
+| Неверный код | `verify` с `1111` | 400 |
+| Лимит попыток | 5 раз неверный код, затем `0000` | 429 |
+| Код лежит в Redis | `docker compose exec redis redis-cli keys 'otp:*'` после `code` | `otp:code:+79991234567` |
+| Код одноразовый | повторить `verify` с тем же `0000` | 400 |
+| Код пишется в лог | окно с `uvicorn` | `Код подтверждения для +79991234567: 0000` |
+| Без токена | `GET /api/auth/me` без заголовка и cookie | 401 |
+
+> **Почему в Swagger `/me` отвечает 200 и без кнопки Authorize.** После `verify` браузер сохранил
+> httpOnly-cookie с токеном и отправляет её сам. Это нормальное поведение. Чтобы проверить ответ 401,
+> используйте curl или режим инкогнито.
+
+## Частые ошибки на этом шаге
+
+| Симптом | Причина | Решение |
+|---|---|---|
+| В Swagger нет эндпоинтов `/api/auth/*` | запущен минимальный `main.py` из главы 02 без роутера | промежуточный `app/main.py` (см. выше) |
+| `Error loading ASGI app. Could not import module "app.main"` | `main.py` лежит в корне, а не в `app/` | перенести в `app/main.py` |
+| `redis.exceptions.ConnectionError` на `/api/auth/code` | не запущен Redis | `docker compose up -d redis` |
+| `relation "users" does not exist` на `verify` | не применены миграции | `alembic upgrade head` |
+| 429 сразу при правильном коде | исчерпан лимит попыток на этот номер | запросить новый код: `code` сбрасывает счётчик |
+| `InsecureKeyLengthWarning` в логе | `JWT_SECRET` короче 32 байт | задать секрет подлиннее в `.env` |
+
+**Готово, когда** вход по номеру с кодом `0000` выдаёт cookie и токен, а все проверки из таблицы дают
+ожидаемый результат.
 
 ← [Шаг 3](03-data-model.md) · [Шаг 5 →](05-schedule.md)

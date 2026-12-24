@@ -8,3 +8,11 @@ __pycache__/
 /guide/
 /booking-service/
 /OnlineRegService/
+
+/app/services/bookings.py
+/app/services/my_bookings.py
+/app/services/slots.py
+/app/services/webhooks.py
+/app/schemas/admin.py
+/app/schemas/booking.py
+/app/worker.py

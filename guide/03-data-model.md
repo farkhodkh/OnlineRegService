@@ -330,8 +330,49 @@ docker compose up -d postgres
 alembic revision --autogenerate -m "initial schema" --rev-id 0001
 ```
 
-Сгенерированный файл обязательно просмотрите. Alembic не удаляет типы `ENUM` при откате, поэтому
-в `downgrade()` их удаление добавлено вручную:
+> **Если `docker-compose.yml` лежит не в корне, а в `docker/`,** добавляйте к каждой команде
+> `docker compose` ключ `-f docker/docker-compose.yml`:
+> ```bash
+> docker compose -f docker/docker-compose.yml up -d postgres
+> ```
+> Пути внутри compose-файла (`build`, тома) Docker считает от папки, где лежит сам файл.
+> Подробности — в [главе 02](02-docker.md).
+
+### ⚠️ Обязательная ручная правка: удаление ENUM в `downgrade()`
+
+Автогенерация создаёт `downgrade()`, который удаляет таблицы, но **не удаляет типы `ENUM`**
+(`booking_status`, `booking_format`, `webhook_status`). PostgreSQL хранит их отдельно от таблиц,
+поэтому после отката они остаются в базе.
+
+Ошибка не видна сразу: `alembic downgrade base` проходит успешно. Падает следующий `upgrade`:
+
+```
+sqlalchemy.exc.ProgrammingError: (asyncpg.exceptions.DuplicateObjectError)
+type "webhook_status" already exists
+[SQL: CREATE TYPE webhook_status AS ENUM ('pending', 'delivered', 'failed')]
+```
+
+Поэтому сгенерированный файл обязательно просмотрите и добавьте в конец `downgrade()`:
+
+```python
+    op.drop_table("users")
+    # Типы ENUM Alembic сам не удаляет.
+    for enum_name in ("booking_status", "booking_format", "webhook_status"):
+        sa.Enum(name=enum_name).drop(op.get_bind(), checkfirst=True)
+```
+
+**Если вы уже наткнулись на ошибку.** Исправленный `downgrade()` старые типы не уберёт: откат
+уже выполнен, таблиц нет, а типы остались. Удалите их вручную, затем повторите цикл миграций:
+
+```bash
+docker compose exec postgres psql -U app -d booking \
+  -c "DROP TYPE IF EXISTS booking_status, booking_format, webhook_status;"
+```
+
+Или пересоздайте базу целиком, если данных в ней ещё нет: `docker compose down -v`
+и `docker compose up -d postgres`.
+
+Итоговый файл миграции:
 
 #### `migrations/versions/0001_initial_schema.py`
 
@@ -495,13 +536,93 @@ def downgrade() -> None:
 
 ## Как проверить
 
+Команды запускаются из корня проекта. Если compose лежит в `docker/`, добавьте
+`-f docker/docker-compose.yml` к командам `docker compose`.
+
+### 1. Миграции применяются и откатываются
+
 ```bash
-alembic upgrade head
-alembic downgrade base && alembic upgrade head    # откат тоже работает
-docker compose exec postgres psql -U app -d booking -c '\d bookings'
+alembic upgrade head && alembic downgrade base && alembic upgrade head
+alembic current                                   # 0001 (head)
 ```
 
-**Готово, когда** `alembic upgrade head` создаёт все таблицы и ограничения на чистой базе,
-а `downgrade base` откатывает всё без ошибок.
+Именно цикл «вверх → вниз → вверх» ловит забытое удаление `ENUM`: одиночный `upgrade` на чистой
+базе пройдёт и без него.
+
+### 2. Модели совпадают с миграцией
+
+```bash
+alembic check                # No new upgrade operations detected.
+```
+
+Если поменяли модель и забыли сгенерировать миграцию, команда это покажет.
+
+### 3. Таблицы и индексы на месте
+
+```bash
+docker compose exec postgres psql -U app -d booking -c '\dt' -c '\d bookings' -c '\d slots'
+```
+
+Ожидается 6 таблиц и `alembic_version`, у `bookings` — индекс
+`uq_bookings_active_client_slot ... WHERE status = 'active'`, у `slots` — проверка
+`ck_slots_booked_count`.
+
+### 4. Ограничения действительно срабатывают
+
+Главная проверка. Скрипт работает в транзакции и в конце откатывается, в базе ничего не остаётся.
+`ON_ERROR_ROLLBACK` нужен, чтобы ожидаемая ошибка не прерывала транзакцию и следующие проверки
+выполнялись.
+
+```bash
+docker compose exec -T postgres psql -U app -d booking <<'EOF'
+\set ON_ERROR_ROLLBACK on
+BEGIN;
+INSERT INTO users (phone) VALUES ('+79990000001'), ('+79990000002');
+INSERT INTO admins (user_id, slug, timezone, format, capacity)
+  VALUES ((SELECT id FROM users WHERE phone = '+79990000001'), 'test', 'Europe/Moscow', 'group', 2);
+INSERT INTO slots (admin_id, starts_at, capacity, booked_count)
+  VALUES ((SELECT id FROM admins WHERE slug = 'test'), '2030-01-07 10:00+03', 2, 1);
+INSERT INTO bookings (slot_id, client_id, status)
+  VALUES ((SELECT id FROM slots LIMIT 1), (SELECT id FROM users WHERE phone = '+79990000002'), 'active');
+\echo '--- 1. повторная активная запись (ждём ошибку unique)'
+INSERT INTO bookings (slot_id, client_id, status)
+  VALUES ((SELECT id FROM slots LIMIT 1), (SELECT id FROM users WHERE phone = '+79990000002'), 'active');
+\echo '--- 2. после отмены можно снова (ждём INSERT 0 1)'
+UPDATE bookings SET status = 'cancelled';
+INSERT INTO bookings (slot_id, client_id, status)
+  VALUES ((SELECT id FROM slots LIMIT 1), (SELECT id FROM users WHERE phone = '+79990000002'), 'active');
+\echo '--- 3. переполнение слота (ждём ошибку ck_slots_booked_count)'
+UPDATE slots SET booked_count = 3;
+\echo '--- 4. дубль телефона (ждём ошибку unique)'
+INSERT INTO users (phone) VALUES ('+79990000001');
+\echo '--- 5. конец раньше начала (ждём ошибку ck_working_hours_interval)'
+INSERT INTO working_hours (admin_id, weekday, start_time, end_time)
+  VALUES ((SELECT id FROM admins WHERE slug = 'test'), 0, '18:00', '09:00');
+ROLLBACK;
+EOF
+```
+
+| Проверка | Ожидаемый результат |
+|---|---|
+| Повторная активная запись на тот же слот | ошибка `uq_bookings_active_client_slot` |
+| Запись после отмены | `INSERT 0 1` |
+| `booked_count` больше `capacity` | ошибка `ck_slots_booked_count` |
+| Повтор телефона | ошибка `users_phone_key` |
+| Конец рабочего дня раньше начала | ошибка `ck_working_hours_interval` |
+
+## Частые ошибки на этом шаге
+
+| Симптом | Причина | Решение |
+|---|---|---|
+| `ModuleNotFoundError: No module named 'app'` при запуске `alembic` | Alembic не видит корень проекта | `prepend_sys_path = .` в `alembic.ini` |
+| `type "webhook_status" already exists` при `upgrade` после `downgrade` | автогенерация не удаляет `ENUM` при откате | ручная правка `downgrade()` и `DROP TYPE` в базе (см. выше) |
+| `alembic check` находит изменения сразу после генерации | модели поменяли после генерации миграции | сгенерировать новую миграцию, а не править старую, если она уже применена где-то ещё |
+| `could not read from input file: Is a directory` в логах postgres | неверный путь к `postgres-init.sql` в compose, Docker создал вместо файла папку | исправить путь, удалить созданную папку, `docker compose down -v` ([глава 02](02-docker.md)) |
+
+**Готово, когда:**
+
+- цикл `upgrade head → downgrade base → upgrade head` проходит без ошибок;
+- `alembic check` не находит расхождений;
+- все пять проверок ограничений дают ожидаемый результат.
 
 ← [Шаг 2](02-docker.md) · [Шаг 4 →](04-auth.md)

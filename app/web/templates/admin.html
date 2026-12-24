@@ -1,0 +1,145 @@
+{% extends "base.html" %}
+{% block title %}Кабинет администратора{% endblock %}
+{% block scripts %}
+<script>
+const HOURS = Array.from({ length: 24 }, (_, h) => `${String(h).padStart(2, "0")}:00`);
+const TIMEZONES = [
+  "Europe/Kaliningrad", "Europe/Moscow", "Europe/Samara", "Asia/Yekaterinburg", "Asia/Omsk",
+  "Asia/Novosibirsk", "Asia/Krasnoyarsk", "Asia/Irkutsk", "Asia/Yakutsk", "Asia/Vladivostok",
+  "Asia/Magadan", "Asia/Kamchatka", "Asia/Tashkent", "Asia/Almaty",
+];
+
+async function start() {
+  const me = await currentUser();
+  if (!me) return renderLogin(app, { title: "Вход для администратора", onDone: start });
+  if (!me.admin_slug) return renderRegister(me.user);
+  renderDashboard(await api("/api/admin/schedule"));
+}
+
+function renderRegister(user) {
+  app.innerHTML = `
+    <form class="card stack" id="register">
+      <h2>Регистрация администратора</h2>
+      <label>Имя <input name="first_name" required maxlength="100" value="${esc(user.first_name)}"></label>
+      <label>Фамилия <input name="last_name" required maxlength="100" value="${esc(user.last_name)}"></label>
+      <label>Название бизнеса <span class="muted">необязательно</span>
+        <input name="business_name" maxlength="200"></label>
+      <p class="muted">Телефон: ${esc(user.phone)}</p>
+      <button type="submit">Зарегистрироваться</button>
+      <p class="error" hidden></p>
+    </form>`;
+  const form = app.querySelector("#register");
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    try {
+      await api("/api/admin/register", { method: "POST", body: Object.fromEntries(new FormData(form)) });
+      await start();
+    } catch (error) {
+      showError(form, error);
+    }
+  });
+}
+
+function hourOptions(selected) {
+  return HOURS.map((h) => `<option ${h === selected ? "selected" : ""}>${h}</option>`).join("");
+}
+
+function renderDashboard(admin, saved = false) {
+  const byDay = Object.fromEntries(admin.working_hours.map((w) => [w.weekday, w]));
+  const zones = TIMEZONES.includes(admin.timezone) ? TIMEZONES : [admin.timezone, ...TIMEZONES];
+  app.innerHTML = `
+    <section class="card stack" ${admin.is_configured ? "" : "hidden"}>
+      <h2>Ссылка для записи клиентов</h2>
+      <div class="row">
+        <input id="link" readonly value="${esc(admin.link)}">
+        <button type="button" id="copy">Скопировать</button>
+      </div>
+      <a href="${esc(admin.link)}" target="_blank">Открыть страницу записи</a>
+    </section>
+
+    <form class="card stack" id="schedule">
+      <h2>Расписание</h2>
+      <fieldset class="row">
+        <label class="radio"><input type="radio" name="format" value="individual"
+          ${admin.format === "individual" ? "checked" : ""}> Индивидуальный</label>
+        <label class="radio"><input type="radio" name="format" value="group"
+          ${admin.format === "group" ? "checked" : ""}> Групповой</label>
+      </fieldset>
+      <label id="capacity-field">Максимум участников
+        <input name="capacity" type="number" min="2" max="100" value="${Math.max(admin.capacity, 2)}"></label>
+      <label>Часовой пояс
+        <select name="timezone">${zones.map((tz) =>
+          `<option ${tz === admin.timezone ? "selected" : ""}>${esc(tz)}</option>`).join("")}</select></label>
+      <p class="muted">Каждая запись длится 60 минут.</p>
+      <div class="stack">
+        ${WEEKDAYS.map((name, day) => {
+          const w = byDay[day];
+          const checked = w || (!admin.is_configured && day < 5);  // по умолчанию — будни
+          return `<div class="day row">
+            <label class="radio"><input type="checkbox" name="day" value="${day}" ${checked ? "checked" : ""}> ${name}</label>
+            <select name="start-${day}">${hourOptions(w ? w.start.slice(0, 5) : "09:00")}</select> —
+            <select name="end-${day}">${hourOptions(w ? w.end.slice(0, 5) : "18:00")}</select>
+          </div>`;
+        }).join("")}
+      </div>
+      <button type="submit">${admin.is_configured ? "Сохранить расписание" : "Сохранить и получить ссылку"}</button>
+      <p class="error" hidden></p>
+      <p class="success" ${saved ? "" : "hidden"}>Расписание сохранено</p>
+    </form>
+
+    <section class="card stack">
+      <h2>Ближайшие записи</h2>
+      <div id="bookings"><p class="muted">Загрузка…</p></div>
+    </section>`;
+
+  const form = app.querySelector("#schedule");
+  const toggleCapacity = () => {
+    app.querySelector("#capacity-field").hidden = form.format.value !== "group";
+  };
+  form.addEventListener("change", toggleCapacity);
+  toggleCapacity();
+
+  app.querySelector("#copy").addEventListener("click", async (event) => {
+    const input = app.querySelector("#link");
+    try {
+      await navigator.clipboard.writeText(input.value);
+    } catch {
+      input.select();
+      document.execCommand("copy");
+    }
+    event.target.textContent = "Скопировано";
+  });
+
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const days = [...form.querySelectorAll('input[name="day"]:checked')].map((i) => Number(i.value));
+    if (!days.length) return showError(form, new Error("Выберите хотя бы один рабочий день"));
+    const body = {
+      format: form.format.value,
+      capacity: Number(form.capacity.value),
+      timezone: form.timezone.value,
+      working_hours: days.map((d) => ({ weekday: d, start: form[`start-${d}`].value, end: form[`end-${d}`].value })),
+    };
+    try {
+      renderDashboard(await api("/api/admin/schedule", { method: "PUT", body }), true);
+    } catch (error) {
+      showError(form, error);
+    }
+  });
+
+  loadBookings(admin.timezone);
+}
+
+async function loadBookings(timeZone) {
+  const box = document.getElementById("bookings");
+  const bookings = await api("/api/admin/bookings");
+  box.innerHTML = bookings.length
+    ? `<ul class="list">${bookings.map((b) => `
+        <li class="booking"><span><b>${esc(formatDateTime(b.starts_at, timeZone))}</b><br>
+        ${esc(b.client_name)} · ${esc(b.client_phone)}</span></li>`).join("")}</ul>`
+    : `<p class="muted">Записей пока нет</p>`;
+}
+
+start().catch((error) => { app.innerHTML = `<p class="error">${esc(error.message)}</p>`; });
+</script>
+{% endblock %}

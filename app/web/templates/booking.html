@@ -1,0 +1,119 @@
+{% extends "base.html" %}
+{% block title %}Запись{% endblock %}
+{% block scripts %}
+<script>
+const SLUG = {{ slug | tojson }};
+let calendar = null;   // информация об администраторе
+let me = null;         // текущий пользователь или null
+let slots = [];
+let activeDay = null;  // YYYY-MM-DD в часовом поясе администратора
+let selected = null;   // starts_at выбранного слота
+
+const dayKey = (iso) => new Intl.DateTimeFormat("en-CA", {
+  timeZone: calendar.timezone, year: "numeric", month: "2-digit", day: "2-digit",
+}).format(new Date(iso));
+const dayLabel = (iso) => new Intl.DateTimeFormat("ru-RU", {
+  timeZone: calendar.timezone, weekday: "short", day: "numeric", month: "short",
+}).format(new Date(iso));
+const timeLabel = (iso) => new Intl.DateTimeFormat("ru-RU", {
+  timeZone: calendar.timezone, hour: "2-digit", minute: "2-digit",
+}).format(new Date(iso));
+
+async function start() {
+  try {
+    [calendar, me] = await Promise.all([api(`/api/public/${SLUG}`), currentUser()]);
+  } catch (error) {
+    app.innerHTML = `<p class="error">${esc(error.message)}</p>`;
+    return;
+  }
+  document.title = `Запись — ${calendar.title}`;
+  await reloadSlots();
+  render();
+}
+
+async function reloadSlots() {
+  slots = await api(`/api/public/${SLUG}/slots`);
+}
+
+function render(message = "") {
+  const days = new Map();
+  for (const slot of slots) {
+    const key = dayKey(slot.starts_at);
+    if (!days.has(key)) days.set(key, []);
+    days.get(key).push(slot);
+  }
+  const hasFree = (list) => list.some((s) => s.free > 0);
+  if (!days.has(activeDay)) {
+    activeDay = [...days.keys()].find((k) => hasFree(days.get(k))) ?? [...days.keys()][0];
+  }
+  const isGroup = calendar.format === "group";
+
+  app.innerHTML = `
+    <section class="card stack">
+      <h1>${esc(calendar.title)}</h1>
+      <p class="muted">${isGroup ? `Групповая запись, до ${calendar.capacity} участников` : "Индивидуальная запись"}
+        · 60 минут · время: ${esc(calendar.timezone)}</p>
+      ${message}
+      ${days.size ? `
+        <div class="chips">${[...days.entries()].map(([key, list]) => `
+          <button type="button" class="chip ${key === activeDay ? "active" : ""}" data-day="${key}"
+            ${hasFree(list) ? "" : "disabled"}>${esc(dayLabel(list[0].starts_at))}</button>`).join("")}
+        </div>
+        <div class="chips">${days.get(activeDay).map((s) => `
+          <button type="button" class="chip ${s.starts_at === selected ? "active" : ""}" data-slot="${s.starts_at}"
+            ${s.free > 0 ? "" : "disabled"}>${timeLabel(s.starts_at)}
+            ${isGroup ? `<small>${s.free > 0 ? `мест: ${s.free}` : "мест нет"}</small>` : ""}</button>`).join("")}
+        </div>` : `<p class="muted">Свободного времени пока нет.</p>`}
+    </section>
+    <div id="checkout"></div>`;
+
+  app.querySelectorAll("[data-day]").forEach((button) => button.addEventListener("click", () => {
+    activeDay = button.dataset.day;
+    selected = null;
+    render();
+  }));
+  app.querySelectorAll("[data-slot]").forEach((button) => button.addEventListener("click", () => {
+    selected = button.dataset.slot;
+    render();
+  }));
+  if (selected) renderCheckout();
+}
+
+function renderCheckout() {
+  const box = document.getElementById("checkout");
+  const when = formatDateTime(selected, calendar.timezone);
+  if (!me || !me.user.first_name || !me.user.last_name) {
+    renderLogin(box, {
+      title: `Запись на ${when}`,
+      askName: true,
+      submitText: "Подтвердить и записаться",
+      onDone: async (user) => { me = { user }; await book(); },
+    });
+    return;
+  }
+  box.innerHTML = `
+    <div class="card stack">
+      <h2>Запись на ${esc(when)}</h2>
+      <p>${esc(me.user.first_name)} ${esc(me.user.last_name)} · ${esc(me.user.phone)}</p>
+      <button type="button" id="book">Записаться</button>
+    </div>`;
+  box.querySelector("#book").addEventListener("click", book);
+}
+
+async function book() {
+  const when = formatDateTime(selected, calendar.timezone);
+  let message;
+  try {
+    await api(`/api/public/${SLUG}/bookings`, { method: "POST", body: { starts_at: selected } });
+    message = `<p class="success">Вы записаны на ${esc(when)}. <a href="/me">Мои записи</a></p>`;
+  } catch (error) {
+    message = `<p class="error">${esc(error.message)}</p>`;
+  }
+  selected = null;
+  await reloadSlots();
+  render(message);
+}
+
+start();
+</script>
+{% endblock %}

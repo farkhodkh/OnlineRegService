@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Онлайн-запись{% endblock %}</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="top">
+    <a href="/admin" class="brand">Онлайн-запись</a>
+    <nav>
+      <a href="/admin">Администратор</a>
+      <a href="/me">Мои записи</a>
+      <button type="button" class="link" id="logout">Выйти</button>
+    </nav>
+  </header>
+  <main class="container" id="app"><p class="muted">Загрузка…</p></main>
+  <script src="/static/app.js"></script>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

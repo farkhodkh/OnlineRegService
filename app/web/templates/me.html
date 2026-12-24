@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% block title %}Мои записи{% endblock %}
+{% block scripts %}
+<script>
+async function start() {
+  const me = await currentUser();
+  if (!me) return renderLogin(app, { title: "Мои записи", onDone: start });
+
+  const bookings = await api("/api/me/bookings");
+  const now = Date.now();
+  app.innerHTML = `
+    <section class="card stack">
+      <h2>Мои записи</h2>
+      <p class="muted">${esc(me.user.first_name)} ${esc(me.user.last_name)} · ${esc(me.user.phone)}</p>
+      ${bookings.length ? `<ul class="list">${bookings.map((b) => {
+        const past = new Date(b.starts_at).getTime() <= now;
+        const active = b.status === "active" && !past;
+        const state = b.status === "cancelled" ? "Отменена" : "Прошла";
+        return `<li class="booking ${active ? "" : "inactive"}">
+          <span><b>${esc(formatDateTime(b.starts_at, b.timezone))}</b><br>
+            ${esc(b.title)} · <a href="/b/${esc(b.admin_slug)}">записаться ещё</a></span>
+          ${active ? `<button type="button" class="secondary" data-cancel="${b.id}">Отменить</button>`
+                   : `<span class="muted">${state}</span>`}
+        </li>`;
+      }).join("")}</ul>` : `<p class="muted">Записей пока нет.</p>`}
+      <p class="error" hidden></p>
+    </section>`;
+
+  app.querySelectorAll("[data-cancel]").forEach((button) => button.addEventListener("click", async () => {
+    if (!confirm("Отменить запись?")) return;
+    try {
+      await api(`/api/me/bookings/${button.dataset.cancel}/cancel`, { method: "POST" });
+      await start();
+    } catch (error) {
+      showError(app.querySelector("section"), error);
+    }
+  }));
+}
+
+start().catch((error) => { app.innerHTML = `<p class="error">${esc(error.message)}</p>`; });
+</script>
+{% endblock %}

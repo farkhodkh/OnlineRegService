@@ -106,4 +106,7 @@ def downgrade() -> None:
     op.drop_index(op.f('ix_webhook_events_status'), table_name='webhook_events')
     op.drop_table('webhook_events')
     op.drop_table('users')
+    # Типы ENUM Alembic сам не удаляет.
+    for enum_name in ('booking_status', 'booking_format', 'webhook_status'):
+        sa.Enum(name=enum_name).drop(op.get_bind(), checkfirst=True)
     # ### end Alembic commands ###

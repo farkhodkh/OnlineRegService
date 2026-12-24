@@ -1,1 +1,1 @@
-Demo.mov
+<video controls src="Demo.mov" title="Title"></video>

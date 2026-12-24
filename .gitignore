@@ -4,3 +4,7 @@ __pycache__/
 .env
 .pytest_cache/
 .ruff_cache/
+# Справочные материалы, не часть проекта
+/guide/
+/booking-service/
+/OnlineRegService/
